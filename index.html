@@ -128,12 +128,24 @@
       margin: 12px 0 5px;
     }
 
-    input {
+    input,
+    textarea.reason {
       width: 100%;
       font: inherit;
       padding: 10px 12px;
       border: 1px solid var(--line);
       border-radius: 9px;
+    }
+
+    textarea.reason {
+      margin-top: 10px;
+      resize: vertical;
+    }
+
+    .reasons {
+      margin-top: 10px;
+      display: grid;
+      gap: 6px;
     }
 
     .two {
@@ -731,6 +743,20 @@
     // Avalanche Fuji block explorer.
     const EXPLORER = "https://testnet.snowtrace.io";
 
+    // Juror reasons. A juror can vote with a short reason: only its sha-256
+    // goes on chain with the vote, so jurors can't copy each other. After the
+    // dispute is resolved, the juror publishes the record and both parties can
+    // read it and check it against that hash.
+    // NIRIUM_AUDIT_URL (off by default): when set, "Publish my reason" pins the
+    // record through Nirium Audit Trail, with no key in the browser, free during
+    // beta; anyone can check it at nirium.xyz/verify. When empty, the juror pins
+    // the downloaded record file anywhere and pastes its CID.
+    //   Testnet node: "https://nirium-agent.fly.dev"
+    const NIRIUM_AUDIT_URL = "";
+    const NIRIUM_VERIFY = "https://nirium.xyz/verify?cid=";
+    const GATEWAYS = ["https://gateway.pinata.cloud/ipfs/", "https://dweb.link/ipfs/"];
+    const FUJI_CHAIN_ID = 43113;
+
     // Contract ABI: functions used by the frontend.
     const ABI = [
       "function createJob(address freelancer,uint256[] amounts,uint64 duration,string title) payable returns (uint256)",
@@ -742,6 +768,8 @@
 
       "function dispute(uint256) payable",
       "function vote(uint256,bool)",
+      "function voteWithReason(uint256,bool,bytes32)",
+      "function publishReason(uint256,string)",
       "function resolve(uint256)",
 
       "function joinJurors() payable",
@@ -753,6 +781,8 @@
       "function getJob(uint256) view returns (tuple(address client,address freelancer,uint64 deadline,uint64 submittedAt,uint8 next,uint8 state,uint256[] amounts))",
 
       "function getDispute(uint256,address) view returns (address[3] jurors,uint8 fVotes,uint8 cVotes,uint64 end,uint8 myVote)",
+      "function currentDisputeId(uint256) view returns (uint256)",
+      "function getReasons(uint256) view returns (bool required,bool resolved,bytes32[3] hashes,string[3] cids)",
 
       "function stake(address) view returns (uint256)",
       "function activeCases(address) view returns (uint256)",
@@ -802,6 +832,67 @@
 
     // Shorten wallet addresses for display.
     const short = a => a.slice(0, 6) + "..." + a.slice(-4);
+
+    /* ---------- Juror reasons ---------- */
+
+    const ZERO32 = "0x" + "0".repeat(64);
+
+    const esc = t => String(t).replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[ch]);
+
+    async function sha256Hex(text) {
+      const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+      return "0x" + [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
+    }
+
+    const reasonKey = (disputeId, juror) =>
+      `quorum-reason:${CONTRACT.toLowerCase()}:${disputeId}:${juror.toLowerCase()}`;
+
+    function downloadText(name, text) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    // The record behind a committed hash: from this browser, or from the file
+    // the juror downloaded when voting.
+    function pickFile() {
+      return new Promise(resolve => {
+        const i = document.createElement("input");
+        i.type = "file";
+        i.accept = "application/json,.json";
+        i.onchange = async () => resolve(i.files[0] ? await i.files[0].text() : null);
+        i.click();
+      });
+    }
+
+    // Fetches a published reason and checks it against the on-chain hash.
+    async function loadReason(el) {
+      const cid = el.dataset.cid;
+      const want = el.dataset.hash.toLowerCase();
+      for (const g of GATEWAYS) {
+        try {
+          const res = await fetch(g + cid);
+          if (!res.ok) continue;
+          const raw = await res.text();
+          let text = raw;
+          let doc = null;
+          try { doc = JSON.parse(raw); } catch {}
+          // A Nirium document wraps the record; a self-pinned file is the record.
+          if (doc && doc.record) text = JSON.stringify(doc.record);
+          const rec = doc && doc.record ? doc.record : doc;
+          const ok = (await sha256Hex(text)) === want;
+          el.innerHTML =
+            (ok ? "&#10003; " : "&#10007; does not match the hash committed with the vote. ") +
+            esc(rec && rec.reason ? `"${rec.reason}"` : "record has no reason field");
+          return;
+        } catch {}
+      }
+      el.textContent = "Could not load the published record right now.";
+    }
 
     // Compare wallet addresses without case sensitivity.
     const same = (a, b) => a.toLowerCase() === b.toLowerCase();
@@ -1029,9 +1120,18 @@
           const j = await c.getJob(id);
 
           let d = null;
+          let r = null;
+          let did = 0;
 
           if (j.state === 1) {
             d = await c.getDispute(id, me);
+          }
+
+          // Reasons stay readable after the dispute closes.
+          did = (await c.currentDisputeId(id)).toNumber();
+          if (did > 0) {
+            if (!d) d = await c.getDispute(id, me);
+            r = await c.getReasons(did);
           }
 
           const isC = same(j.client, me);
@@ -1039,7 +1139,7 @@
           const isJ = d && d.jurors.some(a => same(a, me));
 
           return (isC || isF || isJ)
-            ? { id, j, d, isC, isF, isJ }
+            ? { id, j, d, r, did, isC, isF, isJ }
             : null;
         })
       );
@@ -1051,10 +1151,12 @@
       $("jobs").innerHTML = mine.length
         ? mine.map(card).join("")
         : "No jobs yet. Post one from the Post a job tab.";
+
+      document.querySelectorAll("[data-cid]").forEach(loadReason);
     }
 
     // Build the HTML card for an individual job.
-    function card({ id, j, d, isC, isF, isJ }) {
+    function card({ id, j, d, r, did, isC, isF, isJ }) {
       const now = Date.now() / 1000;
 
       const deadline = j.deadline.toNumber();
@@ -1177,12 +1279,23 @@
           );
 
         if (isJ && d.myVote === 0 && open) {
+          const req = r && r.required;
+          info += `
+            <textarea
+              class="reason"
+              id="reason-${id}"
+              rows="2"
+              maxlength="1000"
+              placeholder="Reason ${req ? "(required)" : "(optional)"}: what you read, what decided it. Only its hash is public until the dispute is resolved."
+            ></textarea>
+          `;
           acts += `
             <button
               class="sm good"
               data-a="vote"
               data-v="1"
               data-id="${id}"
+              data-did="${did}"
             >
               Vote freelancer
             </button>
@@ -1192,6 +1305,7 @@
               data-a="vote"
               data-v="0"
               data-id="${id}"
+              data-did="${did}"
             >
               Vote client
             </button>
@@ -1214,6 +1328,31 @@
             </button>
           `;
         }
+      }
+
+      // Juror reasons, once the dispute is resolved.
+      let reasons = "";
+      if (r && r.resolved && d) {
+        const rows = d.jurors.map((jr, i) => {
+          const h = r.hashes[i];
+          if (h === ZERO32) return "";
+          const cid = r.cids[i];
+          const who = same(jr, me) ? "Your reason" : "Juror " + short(jr);
+          if (cid) {
+            return `<div class="note">${who}:
+              <span data-cid="${esc(cid)}" data-hash="${h}">loading...</span>
+              <a href="${NIRIUM_VERIFY}${encodeURIComponent(cid)}" target="_blank" rel="noreferrer">check</a></div>`;
+          }
+          if (same(jr, me)) {
+            acts += `
+              <button class="sm" data-a="publishReason" data-id="${id}" data-did="${did}">
+                Publish my reason
+              </button>
+            `;
+          }
+          return `<div class="note">${who}: committed with the vote, not published yet.</div>`;
+        }).join("");
+        if (rows.trim()) reasons = `<div class="reasons">${rows}</div>`;
       }
 
       return `
@@ -1239,6 +1378,8 @@
           </div>
 
           ${info ? `<div class="note">${info}</div>` : ""}
+
+          ${reasons}
 
           ${acts ? `<div class="acts">${acts}</div>` : ""}
         </div>
@@ -1266,10 +1407,75 @@
         }
 
         if (a === "vote") {
+          const did = Number(b.dataset.did);
+          const box = $("reason-" + id);
+          const text = box ? box.value.trim() : "";
+          const { required } = await c.getReasons(did);
+
+          if (!text && required) {
+            return toast("This dispute needs a reason with the vote.", true);
+          }
+          if (!text) {
+            return tx(c.vote(id, b.dataset.v === "1"), "Vote recorded.");
+          }
+
+          const record = {
+            type: "quorum-juror-reason-v1",
+            chainId: FUJI_CHAIN_ID,
+            contract: CONTRACT,
+            jobId: Number(id),
+            disputeId: did,
+            juror: me,
+            vote: b.dataset.v === "1" ? "freelancer" : "client",
+            reason: text
+          };
+          const json = JSON.stringify(record);
+          const hash = await sha256Hex(json);
+
+          // Keep the record: it is what gets published after resolution.
+          localStorage.setItem(reasonKey(did, me), json);
+          downloadText(`quorum-reason-dispute-${did}.json`, json);
+
           return tx(
-            c.vote(id, b.dataset.v === "1"),
-            "Vote recorded."
+            c.voteWithReason(id, b.dataset.v === "1", hash),
+            "Vote and reason hash recorded. Keep the downloaded file."
           );
+        }
+
+        if (a === "publishReason") {
+          const did = Number(b.dataset.did);
+          const { hashes } = await c.getReasons(did);
+          const { jurors } = await c.getDispute(id, me);
+          const mine = hashes[jurors.findIndex(x => same(x, me))];
+
+          let json = localStorage.getItem(reasonKey(did, me));
+          if (!json) {
+            toast("Pick the reason file you downloaded when you voted.");
+            json = await pickFile();
+          }
+          if (!json) return;
+          if ((await sha256Hex(json)) !== mine.toLowerCase()) {
+            return toast("That record does not match the hash you committed.", true);
+          }
+
+          let cid;
+          if (NIRIUM_AUDIT_URL) {
+            const res = await fetch(NIRIUM_AUDIT_URL.replace(/\/+$/, "") + "/api/audit/log", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ record: JSON.parse(json), tag: "quorum-juror-reason" })
+            });
+            const out = await res.json().catch(() => ({}));
+            if (!res.ok || !out.cid || "0x" + out.content_sha256 !== mine.toLowerCase()) {
+              return toast("Nirium did not pin the reason: " + (out.error || res.status), true);
+            }
+            cid = out.cid;
+          } else {
+            cid = (prompt("CID where you pinned your reason file:") || "").trim();
+            if (!cid) return;
+          }
+
+          return tx(c.publishReason(did, cid), "Reason published.");
         }
 
         return tx(

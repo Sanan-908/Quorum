@@ -82,6 +82,10 @@ contract JuryEscrow {
         uint8 cVotes;           // Votes in favor of the client.
         address[3] jurors;      // Three selected jurors.
         mapping(address => uint8) vote; // 0 = no vote, 1 = freelancer, 2 = client.
+        bool reasonsRequired;   // Snapshot of `reasonsRequired` when the dispute opened.
+        bool resolved;          // Set by resolve(); reasons can be published after it.
+        mapping(address => bytes32) reasonHash; // sha-256 of each juror's reason record.
+        mapping(address => string) reasonCid;   // Where that record was published.
     }
 
     // -------------------------------------------------------------------------
@@ -120,6 +124,12 @@ contract JuryEscrow {
     /// @notice Accumulated protocol fees awaiting collection by the owner.
     uint256 public treasury;
 
+    /// @notice When true, disputes opened from now on only accept votes that
+    /// carry a reason hash (voteWithReason). Off by default; set by the owner.
+    /// @dev Each dispute keeps the value it opened with, so changing it never
+    /// changes the rules of a vote already in progress.
+    bool public reasonsRequired;
+
     // -------------------------------------------------------------------------
     // Events
     // -------------------------------------------------------------------------
@@ -146,6 +156,16 @@ contract JuryEscrow {
     /// @dev winner: 1 = freelancer, 2 = client, 0 = tie.
     event Resolved(uint256 indexed id, uint8 winner);
 
+    /// @notice A juror committed to a reason when voting. Only the hash is
+    /// public until the dispute is resolved, so jurors can't copy each other.
+    event ReasonCommitted(uint256 indexed id, uint256 indexed disputeId, address indexed juror, bytes32 reasonHash);
+
+    /// @notice After resolution, a juror published the record behind its hash.
+    event ReasonPublished(uint256 indexed disputeId, address indexed juror, bytes32 reasonHash, string cid);
+
+    /// @notice The owner turned required reasons on or off for new disputes.
+    event ReasonsRequiredSet(bool required);
+
     // -------------------------------------------------------------------------
     // Custom errors
     // -------------------------------------------------------------------------
@@ -163,6 +183,7 @@ contract JuryEscrow {
     error ActiveCases();
     error ZeroAmount();
     error PayFailed();
+    error ReasonRequired();
 
     // -------------------------------------------------------------------------
     // Constructor
@@ -322,6 +343,7 @@ contract JuryEscrow {
         _pick(disputeId, j.client, j.freelancer);
 
         _disp[disputeId].end = uint64(block.timestamp + votePeriod);
+        _disp[disputeId].reasonsRequired = reasonsRequired;
 
         j.state = DISPUTED;
 
@@ -335,6 +357,43 @@ contract JuryEscrow {
     /// @dev Each selected juror can vote only once and must vote before the
     /// voting period ends.
     function vote(uint256 id, bool forFreelancer) external {
+        if (_disp[currentDisputeId[id]].reasonsRequired) revert ReasonRequired();
+        _vote(id, forFreelancer);
+    }
+
+    /// @notice Votes and commits to a written reason in one transaction.
+    /// @param reasonHash sha-256 of the juror's reason record (what evidence
+    /// they read, what decided it). The record itself stays off chain until
+    /// the dispute is resolved; see publishReason.
+    function voteWithReason(uint256 id, bool forFreelancer, bytes32 reasonHash) external {
+        if (reasonHash == bytes32(0)) revert BadInput();
+        _vote(id, forFreelancer);
+        uint256 disputeId = currentDisputeId[id];
+        _disp[disputeId].reasonHash[msg.sender] = reasonHash;
+        emit ReasonCommitted(id, disputeId, msg.sender, reasonHash);
+    }
+
+    /// @notice After resolution, points to where the reason record behind the
+    /// juror's committed hash can be fetched. Anyone can check that the record
+    /// hashes to the value committed with the vote.
+    function publishReason(uint256 disputeId, string calldata cid) external {
+        Dispute storage d = _disp[disputeId];
+        if (!d.resolved) revert BadState();
+        bytes32 h = d.reasonHash[msg.sender];
+        if (h == bytes32(0)) revert NotAllowed();
+        if (bytes(cid).length == 0 || bytes(cid).length > 128) revert BadInput();
+        d.reasonCid[msg.sender] = cid;
+        emit ReasonPublished(disputeId, msg.sender, h, cid);
+    }
+
+    /// @notice Turns required reasons on or off for disputes opened from now on.
+    function setReasonsRequired(bool required) external {
+        if (msg.sender != owner) revert NotAllowed();
+        reasonsRequired = required;
+        emit ReasonsRequiredSet(required);
+    }
+
+    function _vote(uint256 id, bool forFreelancer) private {
         uint256 disputeId = currentDisputeId[id];
         Dispute storage d = _disp[disputeId];
 
@@ -379,6 +438,8 @@ contract JuryEscrow {
 
         if (j.state != DISPUTED) revert BadState();
         if (block.timestamp < d.end) revert VotingOpen();
+
+        d.resolved = true;
 
         uint256 amt = j.amounts[j.next];
 
@@ -544,6 +605,24 @@ contract JuryEscrow {
             d.end,
             d.vote[user]
         );
+    }
+
+    /// @notice Reason state of a dispute, in the order of its jurors.
+    /// @return required Whether this dispute only accepted votes with a reason.
+    /// @return resolved Whether the dispute was resolved (reasons can be published).
+    /// @return hashes Each juror's committed reason hash (zero = none).
+    /// @return cids Where each juror published its record ("" = not yet).
+    function getReasons(uint256 disputeId)
+        external
+        view
+        returns (bool required, bool resolved, bytes32[3] memory hashes, string[3] memory cids)
+    {
+        Dispute storage d = _disp[disputeId];
+        for (uint256 i; i < PANEL; ++i) {
+            hashes[i] = d.reasonHash[d.jurors[i]];
+            cids[i] = d.reasonCid[d.jurors[i]];
+        }
+        return (d.reasonsRequired, d.resolved, hashes, cids);
     }
 
     // -------------------------------------------------------------------------

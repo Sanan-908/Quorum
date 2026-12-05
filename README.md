@@ -23,6 +23,15 @@ Quorum is a decentralized freelance platform designed to make payments between c
 5. If a dispute occurs, the client can open a dispute.
 6. Three selected jurors vote, and the smart contract resolves the dispute based on the voting result.
 
+## Juror Reasons (optional)
+
+A vote can carry a short reason: what the juror read and what decided it.
+
+- **Hidden while voting.** `voteWithReason(id, forFreelancer, reasonHash)` stores only the sha-256 of the juror's reason record, so jurors can't copy each other.
+- **Required or optional.** Off by default. The owner can call `setReasonsRequired(true)`; disputes opened after that only accept `voteWithReason`. A dispute keeps the rule it opened with.
+- **Shown after resolution.** Once `resolve` runs, each juror publishes the record with `publishReason(disputeId, cid)`. The dispute card shows each reason with a check against the hash committed with the vote, so the losing side sees why and nobody can change a reason afterwards.
+- **Where the record lives.** The page keeps it in the juror's browser and downloads a copy when voting. To publish, set `NIRIUM_AUDIT_URL` in `index.html` (off by default) and the record is pinned through Nirium Audit Trail, free during beta, checkable at `nirium.xyz/verify`. Or leave it empty and paste the CID of the file pinned anywhere else.
+
 ## Technology Stack
 
 - Solidity
